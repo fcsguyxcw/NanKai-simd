@@ -298,19 +298,25 @@ void MD5Hash_NEON_4(string inputs[4], int count, bit32 states[4][4])
 	uint32x4_t c = vdupq_n_u32(0x98badcfe);
 	uint32x4_t d = vdupq_n_u32(0x10325476);
 
-	for (int block = 0; block < n_blocks; block++) {
+	
 		uint32x4_t x[16];
+		
+		// 1. 将 Byte 指针直接强转为 uint32_t 指针，利用硬件小端序自动拼接字节，消除几百次移位操作！
+		uint32_t* p0 = (uint32_t*)(padded[0] + block * 64);
+		uint32_t* p1 = (uint32_t*)(padded[1 >= count ? 0 : 1] + block * 64);
+		uint32_t* p2 = (uint32_t*)(padded[2 >= count ? 0 : 2] + block * 64);
+		uint32_t* p3 = (uint32_t*)(padded[3 >= count ? 0 : 3] + block * 64);
+
+		// 2. 利用 vsetq_lane_u32 直接将数据塞入 NEON 寄存器的指定通道，绕过 vals 数组的内存读写惩罚
 		for (int j = 0; j < 16; j++) {
-			uint32_t vals[4];
-			for (int k = 0; k < 4; k++) {
-				int actual = (k < count) ? k : 0;
-				vals[k] = (padded[actual][4 * j + block * 64]) |
-				          (padded[actual][4 * j + 1 + block * 64] << 8) |
-				          (padded[actual][4 * j + 2 + block * 64] << 16) |
-				          (padded[actual][4 * j + 3 + block * 64] << 24);
-			}
-			x[j] = vld1q_u32(vals);
+			uint32x4_t vec = vdupq_n_u32(0); // 初始化为一个全 0 向量
+			vec = vsetq_lane_u32(p0[j], vec, 0);
+			vec = vsetq_lane_u32(p1[j], vec, 1);
+			vec = vsetq_lane_u32(p2[j], vec, 2);
+			vec = vsetq_lane_u32(p3[j], vec, 3);
+			x[j] = vec;
 		}
+		// --------------------------------------------------
 
 		uint32x4_t aa = a, bb = b, cc = c, dd = d;
 
