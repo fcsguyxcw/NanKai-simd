@@ -204,15 +204,7 @@ void MD5Hash(string input, bit32 *state)
 				   ((value & 0xff000000) >> 24); // 将最高字节移到最低位
 	}
 
-	// 输出最终的hash结果
-	// for (int i1 = 0; i1 < 4; i1 += 1)
-	// {
-	// 	cout << std::setw(8) << std::setfill('0') << hex << state[i1];
-	// }
-	// cout << endl;
-
 	// 释放动态分配的内存
-	// 实现SIMD并行算法的时候，也请记得及时回收内存！
 	delete[] paddedMessage;
 	delete[] messageLength;
 }
@@ -271,132 +263,136 @@ static inline uint32x4_t ROTATELEFT_neon(uint32x4_t num, const int n) {
 
 void MD5Hash_NEON_4(string inputs[4], int count, bit32 states[4][4])
 {
+	// 栈分配 4 份单块 buffer（绝大多数密码 ≤55 字符，padded 正好 64 字节）
+	alignas(16) Byte buf[4][64];
 	Byte *padded[4];
-	int msgLen[4];
 
 	for (int i = 0; i < count; i++) {
-		padded[i] = StringProcess(inputs[i], &msgLen[i]);
-	}
-
-	int n_blocks = msgLen[0] / 64;
-	for (int i = 1; i < count; i++) {
-		if (msgLen[i] / 64 != n_blocks) {
-			for (int j = 0; j < count; j++) {
+		int len = inputs[i].length();
+		if (len > 55) {
+			// 多块密码极罕见，fallback 到串行
+			for (int j = 0; j < count; j++)
 				MD5Hash(inputs[j], states[j]);
-				delete[] padded[j];
-			}
 			return;
 		}
+		// 内联 MD5 padding，写入栈 buffer
+		Byte *b = buf[i];
+		memcpy(b, inputs[i].c_str(), len);
+		b[len] = 0x80;
+		int padBits = (len * 8) % 512;
+		padBits = (448 - padBits + 512) % 512;
+		if (padBits == 0) padBits = 512;
+		int padBytes = padBits / 8;
+		memset(b + len + 1, 0, padBytes - 1);
+		uint64_t bitLen = (uint64_t)len * 8;
+		for (int k = 0; k < 8; k++)
+			b[len + padBytes + k] = (bitLen >> (k * 8)) & 0xFF;
+		padded[i] = b;
 	}
 
-	for (int i = count; i < 4; i++) {
+	for (int i = count; i < 4; i++)
 		padded[i] = padded[0];
-	}
+
+	// 预计算 uint32_t 指针，消除循环内三元分支
+	uint32_t *pp[4];
+	pp[0] = (uint32_t*)padded[0];
+	pp[1] = (uint32_t*)(count >= 2 ? padded[1] : padded[0]);
+	pp[2] = (uint32_t*)(count >= 3 ? padded[2] : padded[0]);
+	pp[3] = (uint32_t*)(count >= 4 ? padded[3] : padded[0]);
 
 	uint32x4_t a = vdupq_n_u32(0x67452301);
 	uint32x4_t b = vdupq_n_u32(0xefcdab89);
 	uint32x4_t c = vdupq_n_u32(0x98badcfe);
 	uint32x4_t d = vdupq_n_u32(0x10325476);
 
-	
-		uint32x4_t x[16];
-		
-		// 1. 将 Byte 指针直接强转为 uint32_t 指针，利用硬件小端序自动拼接字节，消除几百次移位操作！
-		uint32_t* p0 = (uint32_t*)(padded[0] + block * 64);
-		uint32_t* p1 = (uint32_t*)(padded[1 >= count ? 0 : 1] + block * 64);
-		uint32_t* p2 = (uint32_t*)(padded[2 >= count ? 0 : 2] + block * 64);
-		uint32_t* p3 = (uint32_t*)(padded[3 >= count ? 0 : 3] + block * 64);
-
-		// 2. 利用 vsetq_lane_u32 直接将数据塞入 NEON 寄存器的指定通道，绕过 vals 数组的内存读写惩罚
-		for (int j = 0; j < 16; j++) {
-			uint32x4_t vec = vdupq_n_u32(0); // 初始化为一个全 0 向量
-			vec = vsetq_lane_u32(p0[j], vec, 0);
-			vec = vsetq_lane_u32(p1[j], vec, 1);
-			vec = vsetq_lane_u32(p2[j], vec, 2);
-			vec = vsetq_lane_u32(p3[j], vec, 3);
-			x[j] = vec;
-		}
-		// --------------------------------------------------
-
-		uint32x4_t aa = a, bb = b, cc = c, dd = d;
-
-		/* Round 1 */
-		FF_NEON(a, b, c, d, x[0], s11, 0xd76aa478);
-		FF_NEON(d, a, b, c, x[1], s12, 0xe8c7b756);
-		FF_NEON(c, d, a, b, x[2], s13, 0x242070db);
-		FF_NEON(b, c, d, a, x[3], s14, 0xc1bdceee);
-		FF_NEON(a, b, c, d, x[4], s11, 0xf57c0faf);
-		FF_NEON(d, a, b, c, x[5], s12, 0x4787c62a);
-		FF_NEON(c, d, a, b, x[6], s13, 0xa8304613);
-		FF_NEON(b, c, d, a, x[7], s14, 0xfd469501);
-		FF_NEON(a, b, c, d, x[8], s11, 0x698098d8);
-		FF_NEON(d, a, b, c, x[9], s12, 0x8b44f7af);
-		FF_NEON(c, d, a, b, x[10], s13, 0xffff5bb1);
-		FF_NEON(b, c, d, a, x[11], s14, 0x895cd7be);
-		FF_NEON(a, b, c, d, x[12], s11, 0x6b901122);
-		FF_NEON(d, a, b, c, x[13], s12, 0xfd987193);
-		FF_NEON(c, d, a, b, x[14], s13, 0xa679438e);
-		FF_NEON(b, c, d, a, x[15], s14, 0x49b40821);
-
-		/* Round 2 */
-		GG_NEON(a, b, c, d, x[1], s21, 0xf61e2562);
-		GG_NEON(d, a, b, c, x[6], s22, 0xc040b340);
-		GG_NEON(c, d, a, b, x[11], s23, 0x265e5a51);
-		GG_NEON(b, c, d, a, x[0], s24, 0xe9b6c7aa);
-		GG_NEON(a, b, c, d, x[5], s21, 0xd62f105d);
-		GG_NEON(d, a, b, c, x[10], s22, 0x2441453);
-		GG_NEON(c, d, a, b, x[15], s23, 0xd8a1e681);
-		GG_NEON(b, c, d, a, x[4], s24, 0xe7d3fbc8);
-		GG_NEON(a, b, c, d, x[9], s21, 0x21e1cde6);
-		GG_NEON(d, a, b, c, x[14], s22, 0xc33707d6);
-		GG_NEON(c, d, a, b, x[3], s23, 0xf4d50d87);
-		GG_NEON(b, c, d, a, x[8], s24, 0x455a14ed);
-		GG_NEON(a, b, c, d, x[13], s21, 0xa9e3e905);
-		GG_NEON(d, a, b, c, x[2], s22, 0xfcefa3f8);
-		GG_NEON(c, d, a, b, x[7], s23, 0x676f02d9);
-		GG_NEON(b, c, d, a, x[12], s24, 0x8d2a4c8a);
-
-		/* Round 3 */
-		HH_NEON(a, b, c, d, x[5], s31, 0xfffa3942);
-		HH_NEON(d, a, b, c, x[8], s32, 0x8771f681);
-		HH_NEON(c, d, a, b, x[11], s33, 0x6d9d6122);
-		HH_NEON(b, c, d, a, x[14], s34, 0xfde5380c);
-		HH_NEON(a, b, c, d, x[1], s31, 0xa4beea44);
-		HH_NEON(d, a, b, c, x[4], s32, 0x4bdecfa9);
-		HH_NEON(c, d, a, b, x[7], s33, 0xf6bb4b60);
-		HH_NEON(b, c, d, a, x[10], s34, 0xbebfbc70);
-		HH_NEON(a, b, c, d, x[13], s31, 0x289b7ec6);
-		HH_NEON(d, a, b, c, x[0], s32, 0xeaa127fa);
-		HH_NEON(c, d, a, b, x[3], s33, 0xd4ef3085);
-		HH_NEON(b, c, d, a, x[6], s34, 0x4881d05);
-		HH_NEON(a, b, c, d, x[9], s31, 0xd9d4d039);
-		HH_NEON(d, a, b, c, x[12], s32, 0xe6db99e5);
-		HH_NEON(c, d, a, b, x[15], s33, 0x1fa27cf8);
-		HH_NEON(b, c, d, a, x[2], s34, 0xc4ac5665);
-
-		/* Round 4 */
-		II_NEON(a, b, c, d, x[0], s41, 0xf4292244);
-		II_NEON(d, a, b, c, x[7], s42, 0x432aff97);
-		II_NEON(c, d, a, b, x[14], s43, 0xab9423a7);
-		II_NEON(b, c, d, a, x[5], s44, 0xfc93a039);
-		II_NEON(a, b, c, d, x[12], s41, 0x655b59c3);
-		II_NEON(d, a, b, c, x[3], s42, 0x8f0ccc92);
-		II_NEON(c, d, a, b, x[10], s43, 0xffeff47d);
-		II_NEON(b, c, d, a, x[1], s44, 0x85845dd1);
-		II_NEON(a, b, c, d, x[8], s41, 0x6fa87e4f);
-		II_NEON(d, a, b, c, x[15], s42, 0xfe2ce6e0);
-		II_NEON(c, d, a, b, x[6], s43, 0xa3014314);
-		II_NEON(b, c, d, a, x[13], s44, 0x4e0811a1);
-		II_NEON(a, b, c, d, x[4], s41, 0xf7537e82);
-		II_NEON(d, a, b, c, x[11], s42, 0xbd3af235);
-		II_NEON(c, d, a, b, x[2], s43, 0x2ad7d2bb);
-		II_NEON(b, c, d, a, x[9], s44, 0xeb86d391);
-
-		a = vaddq_u32(a, aa);
-		b = vaddq_u32(b, bb);
-		c = vaddq_u32(c, cc);
-		d = vaddq_u32(d, dd);
+	uint32x4_t x[16];
+	uint32_t *p0 = pp[0], *p1 = pp[1], *p2 = pp[2], *p3 = pp[3];
+	for (int j = 0; j < 16; j++) {
+		uint32x4_t v = vld1q_dup_u32(&p0[j]);
+		v = vsetq_lane_u32(p1[j], v, 1);
+		v = vsetq_lane_u32(p2[j], v, 2);
+		v = vsetq_lane_u32(p3[j], v, 3);
+		x[j] = v;
 	}
+
+	uint32x4_t aa = a, bb = b, cc = c, dd = d;
+
+	/* Round 1 */
+	FF_NEON(a, b, c, d, x[0], s11, 0xd76aa478);
+	FF_NEON(d, a, b, c, x[1], s12, 0xe8c7b756);
+	FF_NEON(c, d, a, b, x[2], s13, 0x242070db);
+	FF_NEON(b, c, d, a, x[3], s14, 0xc1bdceee);
+	FF_NEON(a, b, c, d, x[4], s11, 0xf57c0faf);
+	FF_NEON(d, a, b, c, x[5], s12, 0x4787c62a);
+	FF_NEON(c, d, a, b, x[6], s13, 0xa8304613);
+	FF_NEON(b, c, d, a, x[7], s14, 0xfd469501);
+	FF_NEON(a, b, c, d, x[8], s11, 0x698098d8);
+	FF_NEON(d, a, b, c, x[9], s12, 0x8b44f7af);
+	FF_NEON(c, d, a, b, x[10], s13, 0xffff5bb1);
+	FF_NEON(b, c, d, a, x[11], s14, 0x895cd7be);
+	FF_NEON(a, b, c, d, x[12], s11, 0x6b901122);
+	FF_NEON(d, a, b, c, x[13], s12, 0xfd987193);
+	FF_NEON(c, d, a, b, x[14], s13, 0xa679438e);
+	FF_NEON(b, c, d, a, x[15], s14, 0x49b40821);
+
+	/* Round 2 */
+	GG_NEON(a, b, c, d, x[1], s21, 0xf61e2562);
+	GG_NEON(d, a, b, c, x[6], s22, 0xc040b340);
+	GG_NEON(c, d, a, b, x[11], s23, 0x265e5a51);
+	GG_NEON(b, c, d, a, x[0], s24, 0xe9b6c7aa);
+	GG_NEON(a, b, c, d, x[5], s21, 0xd62f105d);
+	GG_NEON(d, a, b, c, x[10], s22, 0x2441453);
+	GG_NEON(c, d, a, b, x[15], s23, 0xd8a1e681);
+	GG_NEON(b, c, d, a, x[4], s24, 0xe7d3fbc8);
+	GG_NEON(a, b, c, d, x[9], s21, 0x21e1cde6);
+	GG_NEON(d, a, b, c, x[14], s22, 0xc33707d6);
+	GG_NEON(c, d, a, b, x[3], s23, 0xf4d50d87);
+	GG_NEON(b, c, d, a, x[8], s24, 0x455a14ed);
+	GG_NEON(a, b, c, d, x[13], s21, 0xa9e3e905);
+	GG_NEON(d, a, b, c, x[2], s22, 0xfcefa3f8);
+	GG_NEON(c, d, a, b, x[7], s23, 0x676f02d9);
+	GG_NEON(b, c, d, a, x[12], s24, 0x8d2a4c8a);
+
+	/* Round 3 */
+	HH_NEON(a, b, c, d, x[5], s31, 0xfffa3942);
+	HH_NEON(d, a, b, c, x[8], s32, 0x8771f681);
+	HH_NEON(c, d, a, b, x[11], s33, 0x6d9d6122);
+	HH_NEON(b, c, d, a, x[14], s34, 0xfde5380c);
+	HH_NEON(a, b, c, d, x[1], s31, 0xa4beea44);
+	HH_NEON(d, a, b, c, x[4], s32, 0x4bdecfa9);
+	HH_NEON(c, d, a, b, x[7], s33, 0xf6bb4b60);
+	HH_NEON(b, c, d, a, x[10], s34, 0xbebfbc70);
+	HH_NEON(a, b, c, d, x[13], s31, 0x289b7ec6);
+	HH_NEON(d, a, b, c, x[0], s32, 0xeaa127fa);
+	HH_NEON(c, d, a, b, x[3], s33, 0xd4ef3085);
+	HH_NEON(b, c, d, a, x[6], s34, 0x4881d05);
+	HH_NEON(a, b, c, d, x[9], s31, 0xd9d4d039);
+	HH_NEON(d, a, b, c, x[12], s32, 0xe6db99e5);
+	HH_NEON(c, d, a, b, x[15], s33, 0x1fa27cf8);
+	HH_NEON(b, c, d, a, x[2], s34, 0xc4ac5665);
+
+	/* Round 4 */
+	II_NEON(a, b, c, d, x[0], s41, 0xf4292244);
+	II_NEON(d, a, b, c, x[7], s42, 0x432aff97);
+	II_NEON(c, d, a, b, x[14], s43, 0xab9423a7);
+	II_NEON(b, c, d, a, x[5], s44, 0xfc93a039);
+	II_NEON(a, b, c, d, x[12], s41, 0x655b59c3);
+	II_NEON(d, a, b, c, x[3], s42, 0x8f0ccc92);
+	II_NEON(c, d, a, b, x[10], s43, 0xffeff47d);
+	II_NEON(b, c, d, a, x[1], s44, 0x85845dd1);
+	II_NEON(a, b, c, d, x[8], s41, 0x6fa87e4f);
+	II_NEON(d, a, b, c, x[15], s42, 0xfe2ce6e0);
+	II_NEON(c, d, a, b, x[6], s43, 0xa3014314);
+	II_NEON(b, c, d, a, x[13], s44, 0x4e0811a1);
+	II_NEON(a, b, c, d, x[4], s41, 0xf7537e82);
+	II_NEON(d, a, b, c, x[11], s42, 0xbd3af235);
+	II_NEON(c, d, a, b, x[2], s43, 0x2ad7d2bb);
+	II_NEON(b, c, d, a, x[9], s44, 0xeb86d391);
+
+	a = vaddq_u32(a, aa);
+	b = vaddq_u32(b, bb);
+	c = vaddq_u32(c, cc);
+	d = vaddq_u32(d, dd);
 
 	uint32_t a_vals[4], b_vals[4], c_vals[4], d_vals[4];
 	vst1q_u32(a_vals, a);
@@ -405,24 +401,12 @@ void MD5Hash_NEON_4(string inputs[4], int count, bit32 states[4][4])
 	vst1q_u32(d_vals, d);
 
 	for (int i = 0; i < count; i++) {
-		states[i][0] = a_vals[i];
-		states[i][1] = b_vals[i];
-		states[i][2] = c_vals[i];
-		states[i][3] = d_vals[i];
-
-		for (int j = 0; j < 4; j++) {
-			uint32_t val = states[i][j];
-			states[i][j] = ((val & 0xff) << 24) |
-			               ((val & 0xff00) << 8) |
-			               ((val & 0xff0000) >> 8) |
-			               ((val & 0xff000000) >> 24);
-		}
-	}
-
-	for (int i = 0; i < count; i++) {
-		delete[] padded[i];
+		uint32_t s0 = a_vals[i], s1 = b_vals[i], s2 = c_vals[i], s3 = d_vals[i];
+		states[i][0] = ((s0 & 0xff) << 24) | ((s0 & 0xff00) << 8) | ((s0 & 0xff0000) >> 8) | ((s0 & 0xff000000) >> 24);
+		states[i][1] = ((s1 & 0xff) << 24) | ((s1 & 0xff00) << 8) | ((s1 & 0xff0000) >> 8) | ((s1 & 0xff000000) >> 24);
+		states[i][2] = ((s2 & 0xff) << 24) | ((s2 & 0xff00) << 8) | ((s2 & 0xff0000) >> 8) | ((s2 & 0xff000000) >> 24);
+		states[i][3] = ((s3 & 0xff) << 24) | ((s3 & 0xff00) << 8) | ((s3 & 0xff0000) >> 8) | ((s3 & 0xff000000) >> 24);
 	}
 }
 
 #endif // __ARM_NEON || __aarch64__
-
