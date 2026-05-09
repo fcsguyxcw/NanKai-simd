@@ -88,18 +88,12 @@ int main()
         {
             auto start_hash = system_clock::now();
 #if defined(__ARM_NEON) ||defined(__aarch64__)
-            bit32 states_batch[4][4];
-            for (int b = 0; b < q.guesses.size(); b += 4) {
-                string batch[4];
-                int n = (b + 4 <= q.guesses.size()) ? 4 : (q.guesses.size() - b);
-                for (int j = 0; j < n; j++) {
-                    batch[j] = q.guesses[b + j];
-                }
-                MD5Hash_NEON_4(batch, n, states_batch);
-            }
+            vector<bit32*> hash_states;
+            MD5HashBatch(q.guesses, hash_states);
+            for (auto* s : hash_states) delete[] s;
 #else
             bit32 state[4];
-            for (string pw : q.guesses)
+            for (const string& pw : q.guesses)
             {
                 MD5Hash(pw, state);
             }
@@ -112,8 +106,8 @@ int main()
                 //     a << std::setw(8) << std::setfill('0') << hex << state[i1];
                 // }
 
-	            // 在这里对哈希所需的总时长进行计算
-	            auto end_hash = system_clock::now();
+                    // 在这里对哈希所需的总时长进行计算
+                    auto end_hash = system_clock::now();
             auto duration = duration_cast<microseconds>(end_hash - start_hash);
             time_hash += double(duration.count()) * microseconds::period::num / microseconds::period::den;
 
